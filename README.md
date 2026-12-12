@@ -1,3 +1,7 @@
+<p align="center">
+    <img src="docs/amber.png" alt="Amber" width="600">
+</p>
+
 # Amber
 
 Amber manages [Rex](https://www.superlogical.com/rex/) sessions from YAML files. A project in `~/.config/amber/<name>.yml` lists its sessions, each session lists its tabs, and each tab lays out its panes, startup commands included. `amber start <name>` brings every session up and `amber stop <name>` tears them all down.
