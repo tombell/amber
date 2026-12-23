@@ -1,0 +1,33 @@
+namespace amber.tail
+
+priv fn repeat_byte(b: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count { out.push(b) }
+    out
+}
+
+priv fn check_chunks(chunks: [Vec<u8>]) {
+    let t = Tail.new()
+    let all: Vec<u8> = []
+    for chunk in chunks {
+        t.write(chunk.view_of())
+        for b in chunk.view_of() { all.push(b) }
+    }
+    let want = if all.len() > LIMIT {
+        let tail_bytes = all.slice(all.len() - LIMIT, all.len())
+        let text = std.text.from_utf8_lossy(tail_bytes.view_of())
+        "[output truncated]\n$text"
+    } else {
+        std.text.from_utf8_lossy(all.view_of())
+    }
+    assert t.to_string() == want
+}
+
+test "tail retains latest bytes" {
+    check_chunks([])
+    check_chunks([std.bytes.of_str("small"), std.bytes.of_str(" output")])
+    check_chunks([repeat_byte('a', LIMIT)])
+    check_chunks([repeat_byte('a', LIMIT - 2), std.bytes.of_str("bcde")])
+    check_chunks([std.bytes.of_str("prefix"), repeat_byte('b', LIMIT + 1), std.bytes.of_str("end")])
+    check_chunks([repeat_byte('a', LIMIT), repeat_byte('b', LIMIT)])
+}

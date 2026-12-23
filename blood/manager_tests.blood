@@ -1,0 +1,300 @@
+namespace amber.manager
+
+priv struct FakeEnv {
+    events: Vec<str> = [],
+    sessions: Vec<amber.rex.Session> = [],
+    fail_create: str = "",
+    fail_hook: str = "",
+}
+
+priv layer FakeRex(state: Shared<std.sync.Mutex<FakeEnv>>): amber.rex.Rex {
+    fn list_sessions() -> Vec<amber.rex.Session> fails { amber.Fault } {
+        state.with_mutex { mut st => st.sessions.clone() }
+    }
+
+    fn find_session(label: str) -> Option<amber.rex.Session> fails { amber.Fault } {
+        state.with_mutex { mut st =>
+            st.events.push("find $label")
+            for session in st.sessions {
+                if session.label == label {
+                    return .Some(session.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn create_session(request: amber.rex.CreateSession) -> amber.rex.CreatedSession fails { amber.Fault } {
+        let should_fail = state.with_mutex { mut st =>
+            let win_count = request.windows.len()
+            st.events.push("create ${request.label} windows=$win_count")
+            request.label == st.fail_create
+        }
+        if should_fail {
+            fail amber.Fault { text: "create failed" }
+        }
+        let window_ids: Vec<str> = []
+        let i: u64 = 0
+        while i < request.windows.len() {
+            let num = i + 1
+            window_ids.push("window:$num")
+            i += 1
+        }
+        amber.rex.CreatedSession { id: "session:${request.label}", window_ids }
+    }
+
+    fn focus_window(session_id: str, window_id: str) fails { amber.Fault } {
+        state.with_mutex { mut st =>
+            st.events.push("focus $session_id $window_id")
+        }
+    }
+
+    fn kill_session(session_id: str) fails { amber.Fault } {
+        state.with_mutex { mut st =>
+            st.events.push("kill $session_id")
+        }
+    }
+
+    fn select_session(session_id: str) fails { amber.Fault } {
+        state.with_mutex { mut st =>
+            st.events.push("select $session_id")
+        }
+    }
+}
+
+priv layer FakeShell(state: Shared<std.sync.Mutex<FakeEnv>>): HookShell {
+    fn run(_project: str, session_id: str, root: str, command: str) fails { amber.Fault } {
+        let should_fail = state.with_mutex { mut st =>
+            st.events.push("hook $root session=\"$session_id\" $command")
+            command == st.fail_hook
+        }
+        if should_fail {
+            fail amber.Fault { text: "hook failed" }
+        }
+    }
+}
+
+priv fn make_hooks(prefix: str) -> amber.config.Hooks {
+    amber.config.Hooks {
+        before_start: ["$prefix before start"],
+        after_start: ["$prefix after start"],
+        before_stop: ["$prefix before stop"],
+        after_stop: ["$prefix after stop"],
+    }
+}
+
+priv fn demo_project() -> amber.config.Config {
+    amber.config.Config {
+        root: "/project",
+        hooks: make_hooks("project"),
+        sessions: [
+            amber.config.Session {
+                label: "api",
+                root: "/project/api",
+                hooks: make_hooks("api"),
+                tabs: [
+                    amber.config.Tab { label: "server" },
+                    amber.config.Tab { label: "editor" },
+                ],
+            },
+            amber.config.Session {
+                label: "web",
+                root: "/project/web",
+                hooks: make_hooks("web"),
+                tabs: [amber.config.Tab { label: "editor" }],
+            },
+        ],
+    }
+}
+
+test "start creates each session then runs after_start hooks" {
+    let st = Shared.new_mutex(FakeEnv {})
+    defer Shared.release_mutex(move st)
+    provide { FakeRex(st), FakeShell(st) } {
+        let id = start("demo", demo_project())?
+        assert id == "session:api"
+    }
+    let events = st.with_mutex { mut s => s.events.clone() }
+    let want: Vec<str> = [
+        "find api",
+        "find web",
+        "hook /project session=\"\" project before start",
+        "hook /project/api session=\"\" api before start",
+        "create api windows=2",
+        "focus session:api window:1",
+        "hook /project/web session=\"\" web before start",
+        "create web windows=1",
+        "hook /project/api session=\"session:api\" api after start",
+        "hook /project/web session=\"session:web\" web after start",
+        "hook /project session=\"\" project after start",
+    ]
+    assert events == want
+}
+
+test "start only creates missing sessions" {
+    let st = Shared.new_mutex(FakeEnv {
+        sessions: [amber.rex.Session { id: "session:old", label: "api" }],
+    })
+    defer Shared.release_mutex(move st)
+    provide { FakeRex(st), FakeShell(st) } {
+        let id = start("demo", demo_project())?
+        assert id == "session:old"
+    }
+    let events = st.with_mutex { mut s => s.events.clone() }
+    assert !events.contains("create api windows=2")
+    assert events.contains("create web windows=1")
+}
+
+test "start leaves running project alone" {
+    let st = Shared.new_mutex(FakeEnv {
+        sessions: [
+            amber.rex.Session { id: "session:1", label: "api" },
+            amber.rex.Session { id: "session:2", label: "web" },
+        ],
+    })
+    defer Shared.release_mutex(move st)
+    provide { FakeRex(st), FakeShell(st) } {
+        let id = start("demo", demo_project())?
+        assert id == "session:1"
+    }
+    let events = st.with_mutex { mut s => s.events.clone() }
+    let want: Vec<str> = ["find api", "find web"]
+    assert events == want
+}
+
+test "start kills created sessions when a later session fails" {
+    let st1 = Shared.new_mutex(FakeEnv { fail_hook: "web before start" })
+    defer Shared.release_mutex(move st1)
+    provide { FakeRex(st1), FakeShell(st1) } {
+        let res = try start("demo", demo_project())
+        assert res.is_err()
+    }
+    let events1 = st1.with_mutex { mut s => s.events.clone() }
+    assert events1.contains("kill session:api")
+    for e in events1 {
+        assert !e.contains("after start")
+    }
+
+    let st2 = Shared.new_mutex(FakeEnv { fail_create: "web" })
+    defer Shared.release_mutex(move st2)
+    provide { FakeRex(st2), FakeShell(st2) } {
+        let res = try start("demo", demo_project())
+        assert res.is_err()
+    }
+    let events2 = st2.with_mutex { mut s => s.events.clone() }
+    assert events2.contains("kill session:api")
+    for e in events2 {
+        assert !e.contains("after start")
+    }
+}
+
+test "stop runs hooks around each running session" {
+    let st = Shared.new_mutex(FakeEnv {
+        sessions: [amber.rex.Session { id: "session:web", label: "web" }],
+    })
+    defer Shared.release_mutex(move st)
+    provide { FakeRex(st), FakeShell(st) } {
+        stop("demo", demo_project())?
+    }
+    let events = st.with_mutex { mut s => s.events.clone() }
+    let want: Vec<str> = [
+        "find api",
+        "find web",
+        "hook /project session=\"\" project before stop",
+        "hook /project/web session=\"session:web\" web before stop",
+        "kill session:web",
+        "hook /project/web session=\"\" web after stop",
+        "hook /project session=\"\" project after stop",
+    ]
+    assert events == want
+}
+
+test "stop keeps sessions when before_stop fails" {
+    let hooks = ["project before stop", "api before stop"]
+    for h in hooks {
+        let st = Shared.new_mutex(FakeEnv {
+            sessions: [amber.rex.Session { id: "session:api", label: "api" }],
+            fail_hook: h.clone(),
+        })
+        defer Shared.release_mutex(move st)
+        provide { FakeRex(st), FakeShell(st) } {
+            let res = try stop("demo", demo_project())
+            assert res.is_err()
+        }
+        let events = st.with_mutex { mut s => s.events.clone() }
+        assert !events.contains("kill session:api")
+    }
+}
+
+test "layout maps splits and commands" {
+    let session = amber.config.Session {
+        label: "demo",
+        tabs: [amber.config.Tab {
+            label: "server",
+            layout: amber.config.Pane {
+                split: amber.config.SPLIT_RIGHT,
+                ratio: .Some(0.6),
+                panes: [
+                    amber.config.Pane { label: "app", root: "/srv", commands: ["make", "go run ."] },
+                    amber.config.Pane {
+                        split: amber.config.SPLIT_DOWN,
+                        panes: [
+                            amber.config.Pane { root: "/a" },
+                            amber.config.Pane { root: "/b" },
+                        ],
+                    },
+                ],
+            },
+        }],
+    }
+    let req = layout(session)
+    let root = req.windows[0].layout.clone()
+    let amber.rex.Node.Split { direction, ratio, before, after } = root else { assert false }
+    assert direction == amber.rex.DIRECTION_HORIZONTAL
+    assert ratio == .Some(0.6)
+    let amber.rex.Node.Block(app) = before else { assert false }
+    assert app.label == "app"
+    assert app.options.cwd == "/srv"
+    assert app.options.initial_input == "make\ngo run .\n"
+    let amber.rex.Node.Split { direction: ndir, ratio: nratio, before: nb, after: na } = after else { assert false }
+    assert ndir == amber.rex.DIRECTION_VERTICAL
+    assert nratio.is_none()
+    let amber.rex.Node.Block(nb_block) = nb else { assert false }
+    assert nb_block.options.initial_input.is_empty()
+    let amber.rex.Node.Block(na_block) = na else { assert false }
+    assert na_block.options.cwd == "/b"
+}
+
+test "layout changes into home paths from the shell" {
+    let session = amber.config.Session {
+        label: "demo",
+        tabs: [
+            amber.config.Tab {
+                label: "app",
+                layout: amber.config.Pane { root: "~/Code/it's here", commands: ["make"] },
+            },
+            amber.config.Tab {
+                label: "home",
+                layout: amber.config.Pane { root: "~" },
+            },
+        ],
+    }
+    let req = layout(session)
+    let amber.rex.Node.Block(app) = req.windows[0].layout.clone() else { assert false }
+    assert app.options.cwd.is_empty()
+    assert app.options.initial_input == "cd ~/'Code/it'\\''s here'\nmake\n"
+    let amber.rex.Node.Block(home) = req.windows[1].layout.clone() else { assert false }
+    assert home.options.cwd.is_empty()
+    assert home.options.initial_input.is_empty()
+}
+
+test "environment replaces caller Rex context" {
+    let env = environment(["PATH=/bin", "REX_SESSION=mine", "REX_BLOCK=mine", "REX_SERVER=studio"], "demo", "session:new")
+    let want: Vec<str> = ["PATH=/bin", "REX_SERVER=studio", "AMBER_PROJECT=demo", "REX_SESSION=session:new"]
+    assert env == want
+
+    let stripped = environment(["REX_SESSION=mine"], "demo", "")
+    assert !stripped.contains("REX_SESSION=mine")
+    let want2: Vec<str> = ["AMBER_PROJECT=demo"]
+    assert stripped == want2
+}

@@ -1,0 +1,17 @@
+namespace amber.completions
+
+test "completions match Go source files" {
+    provide { std.sys.SystemFs } {
+        let bash = std.sys.Fs.read_text("../internal/cmd/completions/amber.bash")?
+        let fish = std.sys.Fs.read_text("../internal/cmd/completions/amber.fish")?
+        let zsh = std.sys.Fs.read_text("../internal/cmd/completions/amber.zsh")?
+        assert BASH == bash
+        assert FISH == fish
+        assert ZSH == zsh
+    }
+}
+
+test "script_for rejects unknown shell" {
+    let res = try script_for("tcsh")
+    assert res.is_err()
+}

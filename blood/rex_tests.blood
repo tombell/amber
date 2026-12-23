@@ -1,0 +1,110 @@
+namespace amber.rex
+
+@derive(Eq, Show)
+priv struct RecordedCall {
+    args: Vec<str>,
+    stdin: str,
+}
+
+priv struct FakeState {
+    calls: Vec<RecordedCall> = [],
+    responses: Vec<(str, str)> = [],
+}
+
+priv layer FakeRunner(state: Shared<std.sync.Mutex<FakeState>>): Runner {
+    fn run(_binary: str, stdin: Option<Vec<u8>>, args: Vec<str>) -> Vec<u8> fails { amber.Fault } {
+        let stdin_text = match stdin {
+            .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+            .None => ""
+        }
+        let joined = std.text.join(args, " ")
+        let reply = state.with_mutex { mut st =>
+            st.calls.push(RecordedCall { args: args.clone(), stdin: stdin_text.clone() })
+            let found: str = ""
+            for pair in st.responses {
+                if joined.contains(pair.0) {
+                    found = pair.1.clone()
+                    break
+                }
+            }
+            found
+        }
+        std.bytes.of_str(reply)
+    }
+}
+
+test "create_session sends layout in Rex API shape" {
+    let st = Shared.new_mutex(FakeState {
+        responses: [
+            ("session.create", "{\"session_id\":\"session:1\",\"initial_windows\":[{\"window_id\":\"window:1\"}]}"),
+        ],
+    })
+    defer Shared.release_mutex(move st)
+    provide { FakeRunner(st), std.sys.SystemStdio } {
+        let client = Client { binary: "rex", server: "studio", client: "", debug: false }
+        let req = CreateSession {
+            label: "demo",
+            windows: [Window {
+                label: "server",
+                layout: Node.Split {
+                    direction: DIRECTION_HORIZONTAL,
+                    ratio: .Some(0.6),
+                    before: Node.Block(Block {
+                        flavor: TERMINAL_FLAVOR,
+                        label: "app",
+                        options: BlockOptions { cwd: "/srv", initial_input: "go run .\n" },
+                    }),
+                    after: Node.Block(Block {
+                        flavor: TERMINAL_FLAVOR,
+                        label: "",
+                        options: BlockOptions { cwd: "/srv", initial_input: "" },
+                    }),
+                },
+            }],
+        }
+        let created = client.create_session(req)?
+        assert created.id == "session:1"
+        assert created.window_ids.len() == 1
+        assert created.window_ids[0] == "window:1"
+    }
+
+    let call = st.with_mutex { mut st => st.calls[0].clone() }
+    let want_args: Vec<str> = ["-S", "studio", "api", "call", "session.create", "-"]
+    assert call.args == want_args
+
+    let want_json = "{\"label\":\"demo\",\"initial_windows\":[{\"window_label\":\"server\",\"layout\":{\"split\":{\"direction\":\"horizontal\",\"ratio\":0.6,\"before\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"label\":\"app\",\"options\":{\"cwd\":\"/srv\",\"initial_input\":\"go run .\\n\"}}},\"after\":{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":\"/srv\"}}}}}}]}"
+    assert call.stdin == want_json
+}
+
+test "find_session rejects duplicate labels" {
+    let st = Shared.new_mutex(FakeState {
+        responses: [
+            ("ls --json", "{\"sessions\":[{\"session_id\":\"s1\",\"label\":\"demo\"},{\"session_id\":\"s2\",\"label\":\"demo\"},{\"session_id\":\"s3\",\"label\":\"other\"}]}"),
+        ],
+    })
+    defer Shared.release_mutex(move st)
+    provide { FakeRunner(st), std.sys.SystemStdio } {
+        let client = Client { binary: "rex", server: "", client: "", debug: false }
+        let dup = try client.find_session("demo")
+        assert dup.is_err()
+
+        let other = client.find_session("other")?
+        let .Some(s) = other else { assert false }
+        assert s.id == "s3"
+
+        let missing = client.find_session("missing")?
+        assert missing.is_none()
+    }
+}
+
+test "select_session targets client" {
+    let st = Shared.new_mutex(FakeState {})
+    defer Shared.release_mutex(move st)
+    provide { FakeRunner(st), std.sys.SystemStdio } {
+        let client = Client { binary: "rex", server: "studio", client: "macbook", debug: false }
+        client.select_session("session:1")?
+    }
+    let call = st.with_mutex { mut st => st.calls[0].clone() }
+    let want_args: Vec<str> = ["-S", "studio", "-C", "macbook", "do", "session.select", "session_id=session:1"]
+    assert call.args == want_args
+}

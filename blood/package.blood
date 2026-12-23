@@ -1,0 +1,8 @@
+/// Amber in Blood, ported from the Go implementation.
+Package {
+    name: "amber"
+    version: "0.0.0"
+    toolchain: "0.0.20"
+    entry: "amber.main"
+    deps: [Dep { name: "yaml", source: .Blood }]
+}

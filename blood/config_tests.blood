@@ -1,0 +1,205 @@
+namespace amber.config
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let dir = std.path.parent(path)?
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, content)?
+}
+
+test "load resolves roots through nested splits" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let path = "/home/tester/.config/amber/demo.yml"
+        let body = """
+root: ~/Code/demo
+sessions:
+  - label: app
+    root: app
+    tabs:
+      - label: server
+        root: cmd/server
+        split: right
+        ratio: 0.6
+        panes:
+          - commands: ["go run ."]
+          - root: ../..
+            split: down
+            panes:
+              - label: tests
+                commands: ["go test ./..."]
+              - root: /var/log
+                commands: ["tail -f app.log"]
+      - label: editor
+        commands: ["nvim ."]
+  - label: docs
+    tabs:
+      - label: shell
+"""
+        write_file(path, body)?
+        let cfg = load(path, true)?
+
+        let project = "/home/tester/Code/demo"
+        let app = "$project/app"
+        let server = cfg.sessions[0].tabs[0].clone()
+        let nested = server.layout.panes[1].clone()
+        assert cfg.root == project
+        assert cfg.sessions[0].root == app
+        assert server.layout.root == "$app/cmd/server"
+        assert server.layout.panes[0].root == "$app/cmd/server"
+        assert nested.root == app
+        assert nested.panes[0].root == app
+        assert nested.panes[1].root == "/var/log"
+        assert cfg.sessions[0].tabs[1].layout.root == app
+        assert cfg.sessions[1].root == project
+        assert cfg.sessions[1].tabs[0].layout.root == project
+    }
+}
+
+test "validate reports layout problems" {
+    let cfg = Config {
+        root: "/project",
+        sessions: [
+            Session {
+                label: "s",
+                tabs: [
+                    Tab {
+                        label: "a",
+                        layout: Pane {
+                            split: "left",
+                            ratio: .Some(1.5),
+                            commands: ["x"],
+                            panes: [Pane {}],
+                        },
+                    },
+                    Tab {
+                        label: "a",
+                        layout: Pane { panes: [Pane {}, Pane {}] },
+                    },
+                    Tab {
+                        label: "b",
+                        layout: Pane {
+                            split: "down",
+                            panes: [
+                                Pane { commands: [" "] },
+                                Pane {
+                                    label: "x",
+                                    split: "right",
+                                    panes: [Pane {}, Pane {}],
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+            Session {
+                label: "s",
+                hooks: Hooks { after_start: [""] },
+            },
+            Session {
+                label: "a b",
+                tabs: [Tab { label: "a" }],
+            },
+        ],
+    }
+
+    let res = try validate(cfg)
+    let .Err(amber.Fault { text }) = res else { assert false }
+    let expected = [
+        "sessions[0].tabs[0].split must be right or down",
+        "sessions[0].tabs[0].ratio must be greater than 0 and less than 1",
+        "sessions[0].tabs[0].commands cannot be used with split",
+        "sessions[0].tabs[0].panes must contain exactly two panes",
+        "sessions[0].tabs[1].label must be unique",
+        "sessions[0].tabs[1].panes requires split",
+        "sessions[0].tabs[2].panes[0].commands[0] must not be empty",
+        "sessions[0].tabs[2].panes[1].label cannot be used with split",
+        "sessions[1].label must be unique",
+        "sessions[1].after_start[0] must not be empty",
+        "sessions[1].tabs must contain at least one tab",
+        "sessions[2].label must be 1 to 64 ASCII",
+    ]
+    for problem in expected {
+        assert text.contains(problem)
+    }
+}
+
+test "load for server rejects local only paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cases = [
+            "root: Code/demo\nsessions: [{label: s, tabs: [{label: a}]}]\n",
+            "root: ~alice/demo\nsessions: [{label: s, tabs: [{label: a}]}]\n",
+            "root: ~/demo\nsessions: [{label: s, tabs: [{label: a, root: ../..}]}]\n",
+            "root: ~/demo\nsessions: [{label: s, root: ../.., tabs: [{label: a}]}]\n",
+            "root: '~/a\\b'\nsessions: [{label: s, tabs: [{label: a}]}]\n",
+        ]
+        let i: u64 = 0
+        while i < cases.len() {
+            let path = "/tmp/case-$i.yml"
+            write_file(path, cases[i])?
+            let res = try load(path, false)
+            assert res.is_err()
+            i += 1
+        }
+        assert i == cases.len()
+    }
+}
+
+test "load for server keeps home paths for the server" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let path = "/tmp/demo.yml"
+        let body = """
+root: ~/Code/demo
+sessions:
+  - label: demo
+    tabs:
+      - label: app
+        root: cmd/../app
+        split: right
+        panes:
+          - root: ..
+          - root: /var/log
+      - label: home
+        root: ~/
+      - label: srv
+        root: /srv/demo
+"""
+        write_file(path, body)?
+        let cfg = load(path, false)?
+        let tabs = cfg.sessions[0].tabs.clone()
+        assert cfg.root == "~/Code/demo"
+        assert tabs[0].layout.root == "~/Code/demo/app"
+        assert tabs[0].layout.panes[0].root == "~/Code/demo"
+        assert tabs[0].layout.panes[1].root == "/var/log"
+        assert tabs[1].layout.root == "~"
+        assert tabs[2].layout.root == "/srv/demo"
+    }
+}
+
+test "load rejects unknown fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let path = "/tmp/unknown.yml"
+        write_file(path, "root: /demo\nwindows: [{label: a}]\n")?
+        let res = try load(path, true)
+        let .Err(amber.Fault { text }) = res else { assert false }
+        assert text.contains("windows")
+    }
+}
+
+test "decode_yaml rejects multiple documents" {
+    let res = try decode_yaml("root: /a\nsessions: [{label: s, tabs: [{label: t}]}]\n---\nroot: /b\n")
+    let .Err(amber.Fault { text }) = res else { assert false }
+    assert text.contains("multiple YAML documents")
+}
+
+test "load parses examples/project.yml" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let cfg = load("../examples/project.yml", true)?
+        assert cfg.root == "/home/tester/Code/acme"
+        assert cfg.sessions.len() == 2
+        assert cfg.sessions[0].label == "acme-api"
+        assert cfg.sessions[1].label == "acme-web"
+    }
+}

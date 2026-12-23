@@ -1,0 +1,40 @@
+namespace amber.tail
+
+pub const LIMIT: u64 = 64 * 1024
+
+/// Retains at most the last `LIMIT` bytes written to it.
+pub struct Tail {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv truncated: bool = false,
+}
+
+pub fn Tail.new() -> Tail { Tail {} }
+
+/// Appends `chunk`, dropping oldest bytes if total length would exceed `LIMIT`.
+pub fn Tail.write(mut t: Tail, chunk: [u8]) {
+    let n = chunk.len()
+    if n == 0 { return }
+    if n >= LIMIT {
+        if t.buf.len() + n > LIMIT { t.truncated = true }
+        t.buf.clear()
+        t.buf.push_bytes(chunk[n - LIMIT..])
+        return
+    }
+    let total = t.buf.len() + n
+    if total > LIMIT {
+        t.buf.consume(total - LIMIT)
+        t.truncated = true
+    }
+    t.buf.push_bytes(chunk)
+}
+
+pub fn Tail.write_str(mut t: Tail, s: str) {
+    t.write(s)
+}
+
+/// Returns the retained bytes decoded lossily as UTF-8, prefixed with
+/// `"[output truncated]\n"` when older bytes were dropped.
+pub fn Tail.to_string(t: Tail) -> str {
+    let text = std.text.from_utf8_lossy(t.buf.view_of())
+    if t.truncated { "[output truncated]\n$text" } else { text }
+}

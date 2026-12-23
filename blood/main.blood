@@ -1,0 +1,503 @@
+namespace amber
+
+pub const VERSION: str = "amber 0.0.0 (blood)\n"
+
+pub const HELP: str = """
+usage: amber [<flags>] <command>
+
+Commands:
+
+  completion    Generate shell completion script
+  list          List configured projects or running sessions
+  show          Show a session in the Rex app
+  start         Start Rex project sessions
+  stop          Stop Rex project sessions
+
+Special options:
+
+  -d/--debug                 Show debug logging
+  -S/--server <host>         Use a Rex host label or server address
+  -C/--client <app>          Show sessions in this Rex app (label or ID)
+  -v/--version               Show the version number, then exit
+  --help                     Show this message, then exit
+"""
+
+priv const LIST_HELP: str = """
+Usage of amber list:
+  -C string
+    	Rex app label or ID
+  -S string
+    	Rex host label or server address
+  -client string
+    	Rex app label or ID
+  -running
+    	list running sessions
+  -server string
+    	Rex host label or server address
+"""
+
+priv const SHOW_HELP: str = """
+Usage of amber show:
+  -C string
+    	Rex app label or ID
+  -S string
+    	Rex host label or server address
+  -client string
+    	Rex app label or ID
+  -server string
+    	Rex host label or server address
+"""
+
+priv const START_HELP: str = """
+Usage of amber start:
+  -C string
+    	Rex app label or ID
+  -S string
+    	Rex host label or server address
+  -client string
+    	Rex app label or ID
+  -server string
+    	Rex host label or server address
+  -show
+    	show the project's first session after it starts
+"""
+
+priv const STOP_HELP: str = """
+Usage of amber stop:
+  -C string
+    	Rex app label or ID
+  -S string
+    	Rex host label or server address
+  -client string
+    	Rex app label or ID
+  -server string
+    	Rex host label or server address
+"""
+
+pub bundle System = {
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.SystemStdio,
+    std.sys.SystemProcess,
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Version,
+    Completion(str),
+    Complete(str),
+    List { running: bool },
+    Show(str),
+    Start { names: Vec<str>, show: bool },
+    Stop { names: Vec<str> },
+}
+
+@derive(Eq, Show)
+pub struct Invocation {
+    pub debug: bool = false,
+    pub server: str = "",
+    pub client: str = "",
+    pub command: Command,
+}
+
+pub fn main() -> u8 {
+    provide { System } {
+        try {
+            let args = arguments()?
+            let inv = parse_invocation(args.view_of())?
+            let rex_client = amber.rex.Client.new(inv.server, inv.client, inv.debug)
+            let out = provide {
+                amber.rex.LiveRunner,
+                amber.rex.LiveRex(rex_client),
+                amber.manager.LiveHookShell(inv.debug),
+            } {
+                execute(inv)?
+            }
+            if !out.is_empty() {
+                std.sys.Stdio.write_out(out)?
+            }
+            0
+        } catch {
+            HelpRequested { text } => {
+                eprint_block(text)
+                0
+            }
+            UsageError { text } => {
+                eprint_block(text)
+                2
+            }
+            Fault { text } => {
+                std.sys.Stdio.eprintln(text)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn eprint_block(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text.strip_suffix("\n") ?? text.clone())
+}
+
+priv fn arguments() -> Vec<str> needs { std.sys.Env } fails { Fault } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        let .Ok(arg) = try raw.to_str() else {
+            fail Fault { text: "arguments must be valid UTF-8" }
+        }
+        args.push(move arg)
+    }
+    args
+}
+
+/// Parses raw CLI arguments (excluding argv[0]) into an `Invocation`.
+pub fn parse_invocation(args: [str]) -> Invocation fails { Fault, UsageError, HelpRequested } {
+    let debug = false
+    let version = false
+    let server = ""
+    let client = ""
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            i += 1
+            break
+        }
+        if arg.len() < 2 || !arg.starts_with("-") {
+            break
+        }
+        i += 1
+        let parsed = split_flag(arg, HELP)?
+        match parsed.name {
+            "h" | "help" => fail HelpRequested { text: HELP }
+            "d" | "debug" => debug = parse_bool_flag(parsed, HELP)?
+            "v" | "version" => version = parse_bool_flag(parsed, HELP)?
+            "S" | "server" => server = take_non_empty_flag(parsed, args, mut i, "host label or address", HELP)?
+            "C" | "client" => client = take_non_empty_flag(parsed, args, mut i, "app label or ID", HELP)?
+            _ => fail UsageError { text: "flag provided but not defined: -${parsed.name}\n$HELP" }
+        }
+    }
+
+    if version {
+        return Invocation { debug, server, client, command: Command.Version }
+    }
+
+    let remaining = args[i..]
+    if remaining.len() == 0 {
+        fail UsageError { text: HELP }
+    }
+
+    let cmd = remaining[0].clone()
+    let sub_args = remaining[1..]
+
+    match cmd {
+        "__complete" => {
+            if remaining.len() != 2 {
+                fail Fault { text: "usage: amber __complete <projects|sessions>" }
+            }
+            Invocation { debug, server, client, command: Command.Complete(remaining[1].clone()) }
+        }
+        "completion" => {
+            if remaining.len() != 2 {
+                fail Fault { text: "usage: amber completion <bash|fish|zsh>" }
+            }
+            Invocation { debug, server, client, command: Command.Completion(remaining[1].clone()) }
+        }
+        "list" => {
+            let running = false
+            let j: u64 = 0
+            while j < sub_args.len() {
+                let arg = sub_args[j].clone()
+                if arg == "--" {
+                    j += 1
+                    break
+                }
+                if arg.len() < 2 || !arg.starts_with("-") { break }
+                j += 1
+                let parsed = split_flag(arg, LIST_HELP)?
+                match parsed.name {
+                    "h" | "help" => fail HelpRequested { text: LIST_HELP }
+                    "running" => running = parse_bool_flag(parsed, LIST_HELP)?
+                    "S" | "server" => server = take_non_empty_flag(parsed, sub_args, mut j, "host label or address", LIST_HELP)?
+                    "C" | "client" => client = take_non_empty_flag(parsed, sub_args, mut j, "app label or ID", LIST_HELP)?
+                    _ => fail UsageError { text: "flag provided but not defined: -${parsed.name}\n$LIST_HELP" }
+                }
+            }
+            if j != sub_args.len() {
+                fail Fault { text: "usage: amber list [--running]" }
+            }
+            Invocation { debug, server, client, command: Command.List { running } }
+        }
+        "show" => {
+            let j: u64 = 0
+            while j < sub_args.len() {
+                let arg = sub_args[j].clone()
+                if arg == "--" {
+                    j += 1
+                    break
+                }
+                if arg.len() < 2 || !arg.starts_with("-") { break }
+                j += 1
+                let parsed = split_flag(arg, SHOW_HELP)?
+                match parsed.name {
+                    "h" | "help" => fail HelpRequested { text: SHOW_HELP }
+                    "S" | "server" => server = take_non_empty_flag(parsed, sub_args, mut j, "host label or address", SHOW_HELP)?
+                    "C" | "client" => client = take_non_empty_flag(parsed, sub_args, mut j, "app label or ID", SHOW_HELP)?
+                    _ => fail UsageError { text: "flag provided but not defined: -${parsed.name}\n$SHOW_HELP" }
+                }
+            }
+            let pos = sub_args[j..].to_vec()
+            if pos.len() != 1 {
+                fail Fault { text: "usage: amber show <session>" }
+            }
+            Invocation { debug, server, client, command: Command.Show(pos[0].clone()) }
+        }
+        "start" => {
+            let show = false
+            let j: u64 = 0
+            while j < sub_args.len() {
+                let arg = sub_args[j].clone()
+                if arg == "--" {
+                    j += 1
+                    break
+                }
+                if arg.len() < 2 || !arg.starts_with("-") { break }
+                j += 1
+                let parsed = split_flag(arg, START_HELP)?
+                match parsed.name {
+                    "h" | "help" => fail HelpRequested { text: START_HELP }
+                    "show" => show = parse_bool_flag(parsed, START_HELP)?
+                    "S" | "server" => server = take_non_empty_flag(parsed, sub_args, mut j, "host label or address", START_HELP)?
+                    "C" | "client" => client = take_non_empty_flag(parsed, sub_args, mut j, "app label or ID", START_HELP)?
+                    _ => fail UsageError { text: "flag provided but not defined: -${parsed.name}\n$START_HELP" }
+                }
+            }
+            let names = sub_args[j..].to_vec()
+            Invocation { debug, server, client, command: Command.Start { names, show } }
+        }
+        "stop" => {
+            let j: u64 = 0
+            while j < sub_args.len() {
+                let arg = sub_args[j].clone()
+                if arg == "--" {
+                    j += 1
+                    break
+                }
+                if arg.len() < 2 || !arg.starts_with("-") { break }
+                j += 1
+                let parsed = split_flag(arg, STOP_HELP)?
+                match parsed.name {
+                    "h" | "help" => fail HelpRequested { text: STOP_HELP }
+                    "S" | "server" => server = take_non_empty_flag(parsed, sub_args, mut j, "host label or address", STOP_HELP)?
+                    "C" | "client" => client = take_non_empty_flag(parsed, sub_args, mut j, "app label or ID", STOP_HELP)?
+                    _ => fail UsageError { text: "flag provided but not defined: -${parsed.name}\n$STOP_HELP" }
+                }
+            }
+            let names = sub_args[j..].to_vec()
+            Invocation { debug, server, client, command: Command.Stop { names } }
+        }
+        _ => fail Fault { text: "\"$cmd\" is not a known command" }
+    }
+}
+
+priv struct ParsedFlag {
+    name: str,
+    has_value: bool,
+    value: str,
+}
+
+priv fn split_flag(arg: str, usage: str) -> ParsedFlag fails { UsageError } {
+    let body = arg.strip_prefix("--") ?? (arg.strip_prefix("-") ?? "")
+    if body.is_empty() || body.starts_with("-") || body.starts_with("=") {
+        fail UsageError { text: "bad flag syntax: $arg\n$usage" }
+    }
+    let pair_res = try body.split_once("=")
+    match pair_res {
+        .Ok(pair) => ParsedFlag { name: pair.before, has_value: true, value: pair.after }
+        .Err(_) => ParsedFlag { name: body, has_value: false, value: "" }
+    }
+}
+
+priv fn parse_bool_flag(parsed: ParsedFlag, usage: str) -> bool fails { UsageError } {
+    if !parsed.has_value { return true }
+    match parsed.value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => true
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => false
+        _ => fail UsageError {
+            text: "invalid boolean value \"${parsed.value}\" for -${parsed.name}: parse error\n$usage",
+        }
+    }
+}
+
+priv fn take_non_empty_flag(
+    parsed: ParsedFlag,
+    args: [str],
+    mut idx: u64,
+    kind: str,
+    usage: str,
+) -> str fails { UsageError } {
+    let val = if parsed.has_value {
+        parsed.value.clone()
+    } else {
+        if idx >= args.len() {
+            fail UsageError { text: "flag needs an argument: -${parsed.name}\n$usage" }
+        }
+        let v = args[idx].clone()
+        idx += 1
+        v
+    }
+    if val.is_empty() {
+        fail UsageError {
+            text: "invalid value \"\" for flag -${parsed.name}: requires a non-empty $kind\n$usage",
+        }
+    }
+    val
+}
+
+/// Executes a parsed `Invocation` and returns stdout text to print.
+pub fn execute(inv: Invocation) -> str needs { std.sys.Fs, std.sys.Env, amber.rex.Rex, amber.manager.HookShell } fails { Fault } {
+    let local = inv.server.is_empty()
+    match inv.command {
+        Command.Version => VERSION
+        Command.Completion(shell) => amber.completions.script_for(shell)?
+        Command.Complete(kind) => match kind {
+            "projects" => list_projects()?
+            "sessions" => list_running_sessions()?
+            _ => fail Fault { text: "usage: amber __complete <projects|sessions>" }
+        }
+        Command.List { running } => {
+            if running {
+                list_running_sessions()?
+            } else {
+                list_projects()?
+            }
+        }
+        Command.Show(name) => {
+            let found = amber.rex.Rex.find_session(name)?
+            let .Some(session) = found else {
+                fail Fault { text: "session \"$name\" does not exist" }
+            }
+            amber.rex.Rex.select_session(session.id)?
+            ""
+        }
+        Command.Start { names, show } => {
+            if names.is_empty() {
+                fail Fault { text: "usage: amber start [--show] <project names...>" }
+            }
+            if show && names.len() != 1 {
+                fail Fault { text: "--show requires exactly one project" }
+            }
+            let projects = load_projects(names.view_of(), local)?
+            let session_id = ""
+            for p in projects {
+                session_id = amber.manager.start(p.name, p.cfg) catch {
+                    Fault { text } => fail Fault { text: "start project \"${p.name}\": $text" }
+                }
+            }
+            if show {
+                amber.rex.Rex.select_session(session_id)?
+            }
+            ""
+        }
+        Command.Stop { names } => {
+            if names.is_empty() {
+                fail Fault { text: "usage: amber stop <project names...>" }
+            }
+            let projects = load_projects(names.view_of(), local)?
+            for p in projects {
+                amber.manager.stop(p.name, p.cfg) catch {
+                    Fault { text } => fail Fault { text: "stop project \"${p.name}\": $text" }
+                }
+            }
+            ""
+        }
+    }
+}
+
+priv struct LoadedProject {
+    name: str,
+    cfg: amber.config.Config,
+}
+
+priv fn projects_directory() -> str needs { std.sys.Env } fails { Fault } {
+    let home = amber.config.home_dir() catch {
+        Fault { text } => fail Fault { text: "resolve projects directory: $text" }
+    }
+    std.path.join(home, ".config/amber")
+}
+
+priv fn list_projects() -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let dir = projects_directory()?
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return ""
+        std.sys.IoError { kind, path } => fail Fault { text: "read projects directory: $path: ${kind.message()}" }
+    }
+    let projects: Vec<str> = []
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.Dir { continue }
+        let stem_res = try entry.name.strip_suffix(".yml")
+        if stem_res is .Ok(stem) {
+            projects.push(stem)
+        }
+    }
+    projects.sort()
+    let out = ""
+    for p in projects {
+        out.push("$p\n")
+    }
+    out
+}
+
+priv fn list_running_sessions() -> str needs { amber.rex.Rex } fails { Fault } {
+    let sessions = amber.rex.Rex.list_sessions() catch {
+        Fault { text } => fail Fault { text: "list running sessions: $text" }
+    }
+    let labels: Vec<str> = Vec.with_capacity(sessions.len())
+    for session in sessions {
+        labels.push(session.label.clone())
+    }
+    labels.sort()
+    let out = ""
+    for label in labels {
+        out.push("$label\n")
+    }
+    out
+}
+
+/// Validates every requested project upfront before any session is started or stopped.
+priv fn load_projects(names: [str], local: bool) -> Vec<LoadedProject> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let dir = projects_directory()?
+    let projects: Vec<LoadedProject> = Vec.with_capacity(names.len())
+    let invalid: Vec<str> = []
+    for name in names {
+        if !amber.config.valid_name(name) {
+            invalid.push("$name (invalid project name)")
+            continue
+        }
+        let path = std.path.join(dir, "$name.yml")
+        let loaded = try amber.config.load(path, local)
+        let cfg = match loaded {
+            .Ok(c) => c
+            .Err(Fault { text }) => {
+                invalid.push("$name ($text)")
+                continue
+            }
+        }
+        if !local && cfg.has_hooks() {
+            invalid.push("$name (hooks are not supported with --server)")
+            continue
+        }
+        projects.push(LoadedProject { name: name.clone(), cfg })
+    }
+    if !invalid.is_empty() {
+        let joined = std.text.join(invalid, ", ")
+        fail Fault { text: "invalid projects: $joined" }
+    }
+    projects
+}

@@ -1,0 +1,19 @@
+namespace amber
+
+/// Runtime error returned by Amber operations (exits 1).
+@derive(Eq, Show)
+pub struct Fault {
+    pub text: str,
+}
+
+/// CLI flag or usage error already formatted for stderr (exits 2).
+@derive(Eq, Show)
+pub struct UsageError {
+    pub text: str,
+}
+
+/// Sentinel raised when `--help` / `-h` is requested (prints help, exits 0).
+@derive(Eq, Show)
+pub struct HelpRequested {
+    pub text: str,
+}

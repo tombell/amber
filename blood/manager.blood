@@ -1,0 +1,323 @@
+namespace amber.manager
+
+pub const PROJECT_ENV: str = "AMBER_PROJECT"
+pub const SESSION_ENV: str = "REX_SESSION"
+pub const BLOCK_ENV: str = "REX_BLOCK"
+
+/// Executes project and session lifecycle hooks, overridden in tests.
+pub service HookShell {
+    fn run(project: str, session_id: str, root: str, command: str) fails { amber.Fault }
+}
+
+/// Production `HookShell` that executes hooks with `$SHELL -c` in `root`,
+/// capturing merged stdout+stderr into a 64 KiB rolling `Tail`.
+pub layer LiveHookShell(debug: bool): HookShell needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    fn run(project: str, session_id: str, root: str, command: str) fails { amber.Fault } {
+        let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+        if debug {
+            let q_root = std.text.fmt_quoted(root)
+            let q_proj = std.text.fmt_quoted(project)
+            let q_sess = std.text.fmt_quoted(session_id)
+            let q_cmd = std.text.fmt_quoted(command)
+            std.sys.Stdio.eprintln("cd $q_root && $PROJECT_ENV=$q_proj $SESSION_ENV=$q_sess $shell -c $q_cmd")
+        }
+
+        let current_env = env_pairs_to_strings(std.sys.Env.vars())
+        let hook_env = environment(current_env.view_of(), project, session_id)
+        let cmd = std.sys.command(shell)
+        cmd.args = ["-c", command.clone()]
+        cmd.cwd = root.clone()
+        cmd.env = .Some(hook_env)
+        cmd.stderr = .MergeStdout
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let child = try {
+            std.sys.spawn_io(cmd, opts)?
+        } catch {
+            std.sys.IoError { kind, path } => fail amber.Fault { text: "$path: ${kind.message()}" }
+        }
+        let tail = amber.tail.Tail.new()
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        loop {
+            chunk.clear()
+            let read_res = try child.read_stdout_some(mut chunk)
+            match read_res {
+                .Ok(n) if n == 0 => break
+                .Ok(_) => tail.write(chunk.view_of())
+                .Err(std.sys.IoError { kind, path }) => {
+                    child.abort()
+                    fail amber.Fault { text: "$path: ${kind.message()}" }
+                }
+            }
+        }
+        let status = try {
+            child.wait()?
+        } catch {
+            std.sys.IoError { kind, path } => fail amber.Fault { text: "$path: ${kind.message()}" }
+        }
+        match status {
+            std.sys.Exit.Code { code } if code == 0 => ()
+            other => {
+                let base = match other {
+                    std.sys.Exit.Code { code } => "exit status $code"
+                    std.sys.Exit.Signal { number } => "signal $number"
+                    std.sys.Exit.Unknown => "process exited abnormally"
+                }
+                let message = tail.to_string().trim()
+                if !message.is_empty() {
+                    fail amber.Fault { text: "$base: $message" }
+                }
+                fail amber.Fault { text: base }
+            }
+        }
+    }
+}
+
+priv fn env_pairs_to_strings(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+/// Creates each of the project's sessions that does not exist yet and returns
+/// the ID of the project's first session. Rolls back newly created sessions if
+/// any session fails before all sessions exist.
+pub fn start(project: str, cfg: amber.config.Config) -> str needs { amber.rex.Rex, HookShell } fails { amber.Fault } {
+    amber.config.validate(cfg)?
+
+    let ids: Vec<str> = Vec.with_capacity(cfg.sessions.len())
+    for _ in 0..cfg.sessions.len() { ids.push("") }
+    let missing: Vec<u64> = []
+
+    let i: u64 = 0
+    while i < cfg.sessions.len() {
+        let label = cfg.sessions[i].label.clone()
+        let found = amber.rex.Rex.find_session(label) catch {
+            amber.Fault { text } => fail amber.Fault { text: "check session \"$label\": $text" }
+        }
+        match found {
+            .Some(existing) => ids[i] = existing.id
+            .None => missing.push(i)
+        }
+        i += 1
+    }
+    if missing.is_empty() {
+        return ids[0].clone()
+    }
+
+    run_hooks(project, "", cfg.root, cfg.hooks.before_start.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "run project before_start: $text" }
+    }
+
+    let created: Vec<str> = []
+    for idx in missing {
+        let session = cfg.sessions[idx].clone()
+        let before_res = try {
+            run_hooks(project, "", session.root, session.hooks.before_start.view_of())?
+        }
+        if before_res is .Err(amber.Fault { text }) {
+            fail rollback(created.view_of(), "run session \"${session.label}\" before_start: $text")
+        }
+
+        let create_res = try amber.rex.Rex.create_session(layout(session))
+        let created_sess = match create_res {
+            .Ok(s) => s
+            .Err(amber.Fault { text }) => fail rollback(created.view_of(), text)
+        }
+        ids[idx] = created_sess.id.clone()
+        created.push(created_sess.id.clone())
+
+        // Rex makes the last initial window active; focus the first like the config reads.
+        if created_sess.window_ids.len() > 1 {
+            let focus_res = try amber.rex.Rex.focus_window(created_sess.id, created_sess.window_ids[0])
+            if focus_res is .Err(amber.Fault { text }) {
+                fail rollback(created.view_of(), text)
+            }
+        }
+    }
+
+    for idx in missing {
+        let session = cfg.sessions[idx].clone()
+        run_hooks(project, ids[idx], session.root, session.hooks.after_start.view_of()) catch {
+            amber.Fault { text } => fail amber.Fault { text: "run session \"${session.label}\" after_start: $text" }
+        }
+    }
+    run_hooks(project, "", cfg.root, cfg.hooks.after_start.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "run project after_start: $text" }
+    }
+    ids[0].clone()
+}
+
+priv fn rollback(created: [str], cause: str) -> amber.Fault needs { amber.rex.Rex } {
+    let messages: Vec<str> = [cause.clone()]
+    let i = created.len()
+    while i > 0 {
+        i -= 1
+        let kill_res = try amber.rex.Rex.kill_session(created[i])
+        if kill_res is .Err(amber.Fault { text }) {
+            messages.push("roll back: $text")
+        }
+    }
+    amber.Fault { text: std.text.join(messages, "\n") }
+}
+
+priv struct RunningSession {
+    id: str,
+    session: amber.config.Session,
+}
+
+/// Kills each of the project's running sessions, running project and session
+/// stop hooks around them.
+pub fn stop(project: str, cfg: amber.config.Config) needs { amber.rex.Rex, HookShell } fails { amber.Fault } {
+    amber.config.validate(cfg)?
+
+    let running: Vec<RunningSession> = []
+    for session in cfg.sessions {
+        let label = session.label.clone()
+        let found = amber.rex.Rex.find_session(label) catch {
+            amber.Fault { text } => fail amber.Fault { text: "check session \"$label\": $text" }
+        }
+        if found is .Some(existing) {
+            running.push(RunningSession { id: existing.id, session: session.clone() })
+        }
+    }
+    if running.is_empty() { return }
+
+    run_hooks(project, "", cfg.root, cfg.hooks.before_stop.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "run project before_stop: $text" }
+    }
+    for r in running {
+        let label = r.session.label.clone()
+        run_hooks(project, r.id, r.session.root, r.session.hooks.before_stop.view_of()) catch {
+            amber.Fault { text } => fail amber.Fault { text: "run session \"$label\" before_stop: $text" }
+        }
+        amber.rex.Rex.kill_session(r.id)?
+        run_hooks(project, "", r.session.root, r.session.hooks.after_stop.view_of()) catch {
+            amber.Fault { text } => fail amber.Fault { text: "run session \"$label\" after_stop: $text" }
+        }
+    }
+    run_hooks(project, "", cfg.root, cfg.hooks.after_stop.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "run project after_stop: $text" }
+    }
+}
+
+priv fn run_hooks(project: str, session_id: str, root: str, hooks: [str]) needs { HookShell } fails { amber.Fault } {
+    let i: u64 = 0
+    while i < hooks.len() {
+        let idx = i + 1
+        HookShell.run(project, session_id, root, hooks[i]) catch {
+            amber.Fault { text } => fail amber.Fault { text: "hook $idx: $text" }
+        }
+        i += 1
+    }
+}
+
+/// Converts a session config into a single `session.create` request.
+pub fn layout(session: amber.config.Session) -> amber.rex.CreateSession {
+    let windows: Vec<amber.rex.Window> = Vec.with_capacity(session.tabs.len())
+    for tab in session.tabs {
+        windows.push(amber.rex.Window {
+            label: tab.label.clone(),
+            layout: layout_node(tab.layout),
+        })
+    }
+    amber.rex.CreateSession { label: session.label.clone(), windows }
+}
+
+priv fn layout_node(pane: amber.config.Pane) -> amber.rex.Node {
+    if pane.split.is_empty() {
+        let cwd = pane.root.clone()
+        let commands: Vec<str> = []
+        // Rex does not expand ~ in cwd, and an empty cwd starts in the home
+        // directory, so the shell changes into a path under ~ itself.
+        if cwd.starts_with("~") {
+            if cwd != "~" {
+                let rest = cwd.strip_prefix("~/") ?? (cwd.strip_prefix("~") ?? "")
+                commands.push("cd ~/${shell_quote(rest)}")
+            }
+            cwd = ""
+        }
+        commands.append_cloned(pane.commands)
+        let initial_input = if !commands.is_empty() {
+            "${std.text.join(commands, "\n")}\n"
+        } else {
+            ""
+        }
+        return amber.rex.Node.Block(amber.rex.Block {
+            flavor: amber.rex.TERMINAL_FLAVOR,
+            label: pane.label.clone(),
+            options: amber.rex.BlockOptions { cwd, initial_input },
+        })
+    }
+
+    let direction = if pane.split == amber.config.SPLIT_DOWN {
+        amber.rex.DIRECTION_VERTICAL
+    } else {
+        amber.rex.DIRECTION_HORIZONTAL
+    }
+    amber.rex.Node.Split {
+        direction,
+        ratio: pane.ratio,
+        before: layout_node(pane.panes[0]),
+        after: layout_node(pane.panes[1]),
+    }
+}
+
+/// Quotes a path so sh, bash, zsh, and fish all read it identically.
+/// Config loading rejects backslashes, which fish treats as escapes inside single quotes.
+pub fn shell_quote(path: str) -> str {
+    if is_shell_safe(path) {
+        return path.clone()
+    }
+    std.os.shell_quote(path)
+}
+
+priv fn is_shell_safe(path: str) -> bool {
+    if path.is_empty() { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        let ok = std.text.is_ascii_alnum(b)
+            || b == '/'
+            || b == '.'
+            || b == '_'
+            || b == '-'
+            || b == '+'
+            || b == ','
+            || b == ':'
+            || b == '@'
+            || b == '%'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Builds the hook environment: drops caller's `REX_SESSION`, `REX_BLOCK`, and
+/// `AMBER_PROJECT`, then sets `AMBER_PROJECT` and (when non-empty) `REX_SESSION`.
+pub fn environment(env: [str], project: str, session_id: str) -> Vec<str> {
+    let result: Vec<str> = Vec.with_capacity(env.len() + 2)
+    for entry in env {
+        let pair_res = try entry.split_once("=")
+        let name = match pair_res {
+            .Ok(pair) => pair.before
+            .Err(_) => entry.clone()
+        }
+        if name == SESSION_ENV || name == BLOCK_ENV || name == PROJECT_ENV {
+            continue
+        }
+        result.push(entry.clone())
+    }
+    result.push("$PROJECT_ENV=$project")
+    if !session_id.is_empty() {
+        result.push("$SESSION_ENV=$session_id")
+    }
+    result
+}
