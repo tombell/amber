@@ -1,0 +1,377 @@
+namespace amber.rex
+
+pub const TERMINAL_FLAVOR: str = "com.superlogical.terminal.shell"
+pub const DIRECTION_HORIZONTAL: str = "horizontal"
+pub const DIRECTION_VERTICAL: str = "vertical"
+
+priv const EXIT_NOT_FOUND: u8 = 3
+priv const EXIT_UNREACHABLE: u8 = 4
+
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str = "",
+    pub label: str = "",
+}
+
+@derive(Eq, Show)
+pub struct BlockOptions {
+    pub cwd: str = "",
+    pub initial_input: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Block {
+    pub flavor: str = "",
+    pub label: str = "",
+    pub options: BlockOptions = BlockOptions {},
+}
+
+/// One node of a `session.create` layout: either a terminal block or a split.
+@derive(Eq, Show)
+pub enum Node {
+    Block(Block),
+    Split {
+        direction: str,
+        ratio: Option<f64>,
+        before: Node,
+        after: Node,
+    },
+}
+
+@derive(Eq, Show)
+pub struct Window {
+    pub label: str = "",
+    pub layout: Node,
+}
+
+@derive(Eq, Show)
+pub struct CreateSession {
+    pub label: str = "",
+    pub windows: Vec<Window> = [],
+}
+
+@derive(Eq, Show)
+pub struct CreatedSession {
+    pub id: str = "",
+    pub window_ids: Vec<str> = [],
+}
+
+/// Low-level subprocess execution for the `rex` CLI, overridden in tests.
+pub service Runner {
+    fn run(binary: str, stdin: Option<Vec<u8>>, args: Vec<str>) -> Vec<u8> fails { amber.Fault }
+}
+
+/// High-level Rex client service used by `amber.manager` and `amber.main`.
+pub service Rex {
+    fn list_sessions() -> Vec<Session> fails { amber.Fault }
+    fn find_session(label: str) -> Option<Session> fails { amber.Fault }
+    fn create_session(request: CreateSession) -> CreatedSession fails { amber.Fault }
+    fn focus_window(session_id: str, window_id: str) fails { amber.Fault }
+    fn kill_session(session_id: str) fails { amber.Fault }
+    fn select_session(session_id: str) fails { amber.Fault }
+}
+
+/// Production `Runner` backed by `std.sys.Process`.
+pub layer LiveRunner: Runner needs { std.sys.Process } {
+    fn run(binary: str, stdin: Option<Vec<u8>>, args: Vec<str>) -> Vec<u8> fails { amber.Fault } {
+        let cmd = std.sys.command(binary)
+        cmd.args = args.clone()
+        let opts = std.sys.SpawnOptions {
+            stdin: if stdin.is_some() { .Pipe } else { .Null },
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let child = try {
+            std.sys.spawn_io(cmd, opts)?
+        } catch {
+            std.sys.IoError { kind, path } => fail amber.Fault { text: "$path: ${kind.message()}" }
+        }
+        if stdin is .Some(payload) {
+            let write_res = try {
+                child.write_all(payload.view_of())?
+            }
+            if write_res is .Err(std.sys.IoError { kind, path }) {
+                child.abort()
+                fail amber.Fault { text: "$path: ${kind.message()}" }
+            }
+            child.close_stdin()
+        }
+        let output = try {
+            child.close()?
+        } catch {
+            std.sys.IoError { kind, path } => fail amber.Fault { text: "$path: ${kind.message()}" }
+        }
+        match output.status {
+            std.sys.Exit.Code { code } if code == 0 => std.bytes.of_str(output.stdout)
+            status => {
+                let tail = amber.tail.Tail.new()
+                tail.write_str(output.stderr)
+                let message = tail.to_string().trim()
+                let base = match status {
+                    std.sys.Exit.Code { code } if code == EXIT_NOT_FOUND => "target not found or ambiguous"
+                    std.sys.Exit.Code { code } if code == EXIT_UNREACHABLE => "Rex server unreachable"
+                    std.sys.Exit.Code { code } => "exit status $code"
+                    std.sys.Exit.Signal { number } => "signal $number"
+                    std.sys.Exit.Unknown => "process exited abnormally"
+                }
+                if !message.is_empty() {
+                    fail amber.Fault { text: "$base: $message" }
+                }
+                fail amber.Fault { text: base }
+            }
+        }
+    }
+}
+
+/// Configuration for invoking the `rex` CLI.
+@derive(Eq, Show)
+pub struct Client {
+    pub binary: str = "rex",
+    pub server: str = "",
+    pub client: str = "",
+    pub debug: bool = false,
+}
+
+/// Builds a `Client` resolving `REX_BIN_DIR` from the environment.
+pub fn Client.new(server: str, client: str, debug: bool) -> Client needs { std.sys.Env } {
+    Client {
+        binary: resolve_binary(),
+        server: server.clone(),
+        client: client.clone(),
+        debug,
+    }
+}
+
+pub fn resolve_binary() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("REX_BIN_DIR") {
+        .Some(dir) => std.path.join(dir, "rex")
+        .None => "rex"
+    }
+}
+
+/// Production `Rex` layer backed by `Client` and `Runner`.
+pub layer LiveRex(client: Client): Rex needs { Runner, std.sys.Stdio } {
+    fn list_sessions() -> Vec<Session> fails { amber.Fault } {
+        client.list_sessions()?
+    }
+
+    fn find_session(label: str) -> Option<Session> fails { amber.Fault } {
+        client.find_session(label)?
+    }
+
+    fn create_session(request: CreateSession) -> CreatedSession fails { amber.Fault } {
+        client.create_session(request)?
+    }
+
+    fn focus_window(session_id: str, window_id: str) fails { amber.Fault } {
+        client.focus_window(session_id, window_id)?
+    }
+
+    fn kill_session(session_id: str) fails { amber.Fault } {
+        client.kill_session(session_id)?
+    }
+
+    fn select_session(session_id: str) fails { amber.Fault } {
+        client.select_session(session_id)?
+    }
+}
+
+pub fn Client.list_sessions(c: Client) -> Vec<Session> needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let out = c.run(.None, ["ls", "--json"]) catch {
+        amber.Fault { text } => fail amber.Fault { text: "list sessions: $text" }
+    }
+    decode_session_list(out.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "parse session list: $text" }
+    }
+}
+
+/// Returns the unique session with `label`, `.None` if absent, or fails if multiple match.
+pub fn Client.find_session(c: Client, label: str) -> Option<Session> needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let sessions = c.list_sessions()?
+    let matches: Vec<Session> = []
+    for session in sessions {
+        if session.label == label {
+            matches.push(session.clone())
+        }
+    }
+    let count = matches.len()
+    if count == 0 { return .None }
+    if count == 1 { return .Some(matches[0].clone()) }
+    fail amber.Fault { text: "$count sessions are labelled \"$label\"" }
+}
+
+pub fn Client.create_session(c: Client, request: CreateSession) -> CreatedSession needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let payload = encode_create_session(request)
+    let out = c.run(.Some(std.bytes.Bytes.into_vec(move payload)), ["api", "call", "session.create", "-"]) catch {
+        amber.Fault { text } => fail amber.Fault { text: "create session \"${request.label}\": $text" }
+    }
+    decode_created_session(out.view_of()) catch {
+        amber.Fault { text } => fail amber.Fault { text: "parse created session: $text" }
+    }
+}
+
+pub fn Client.focus_window(c: Client, session_id: str, window_id: str) needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let _ = c.run(.None, ["focus", "-s", session_id.clone(), window_id.clone()]) catch {
+        amber.Fault { text } => fail amber.Fault { text: "focus window $window_id: $text" }
+    }
+}
+
+pub fn Client.kill_session(c: Client, session_id: str) needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let _ = c.run(.None, ["kill", session_id.clone()]) catch {
+        amber.Fault { text } => fail amber.Fault { text: "kill session $session_id: $text" }
+    }
+}
+
+pub fn Client.select_session(c: Client, session_id: str) needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let args: Vec<str> = []
+    if !c.client.is_empty() {
+        args.push("-C")
+        args.push(c.client.clone())
+    }
+    args.push("do")
+    args.push("session.select")
+    args.push("session_id=$session_id")
+    let _ = c.run(.None, args) catch {
+        amber.Fault { text } => fail amber.Fault { text: "show session $session_id: $text" }
+    }
+}
+
+priv fn Client.run(c: Client, stdin: Option<Vec<u8>>, base_args: Vec<str>) -> Vec<u8> needs { Runner, std.sys.Stdio } fails { amber.Fault } {
+    let args: Vec<str> = []
+    if !c.server.is_empty() {
+        args.push("-S")
+        args.push(c.server.clone())
+    }
+    args.append_cloned(base_args)
+    if c.debug {
+        let formatted = format_arguments(args.view_of())
+        std.sys.Stdio.eprintln("${c.binary} $formatted")
+    }
+    Runner.run(c.binary, stdin, args)?
+}
+
+/// Encodes a `CreateSession` payload matching Rex's `session.create` JSON wire format.
+pub fn encode_create_session(req: CreateSession) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("label", req.label)
+        w.field_array("initial_windows") { mut w =>
+            for win in req.windows {
+                w.object { mut w =>
+                    w.field_str("window_label", win.label)
+                    w.key("layout")
+                    encode_node(mut w, win.layout)
+                }
+            }
+        }
+    }
+    w.finish_bytes()
+}
+
+priv fn encode_node(mut w: std.json.Writer, node: Node) {
+    match node {
+        Node.Block(block) => {
+            w.object { mut w =>
+                w.field_object("block") { mut w =>
+                    w.field_str("flavor", block.flavor)
+                    if !block.label.is_empty() {
+                        w.field_str("label", block.label)
+                    }
+                    w.field_object("options") { mut w =>
+                        if !block.options.cwd.is_empty() {
+                            w.field_str("cwd", block.options.cwd)
+                        }
+                        if !block.options.initial_input.is_empty() {
+                            w.field_str("initial_input", block.options.initial_input)
+                        }
+                    }
+                }
+            }
+        }
+        Node.Split { direction, ratio, before, after } => {
+            w.object { mut w =>
+                w.field_object("split") { mut w =>
+                    w.field_str("direction", direction)
+                    if ratio is .Some(r) {
+                        w.field_f64("ratio", r)
+                    }
+                    w.key("before")
+                    encode_node(mut w, before)
+                    w.key("after")
+                    encode_node(mut w, after)
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct SessionWire {
+    session_id: str = "",
+    label: str = "",
+}
+
+@derive(std.Json)
+priv struct SessionListWire {
+    sessions: Vec<SessionWire> = [],
+}
+
+@derive(std.Json)
+priv struct WindowIdWire {
+    window_id: str = "",
+}
+
+@derive(std.Json)
+priv struct CreatedSessionWire {
+    session_id: str = "",
+    initial_windows: Vec<WindowIdWire> = [],
+}
+
+pub fn decode_session_list(bytes: [u8]) -> Vec<Session> fails { amber.Fault } {
+    let wire: SessionListWire = std.json.decode_bytes<SessionListWire>(bytes) catch {
+        std.json.Bad { .. } => fail amber.Fault { text: "invalid JSON response" }
+    }
+    let sessions: Vec<Session> = Vec.with_capacity(wire.sessions.len())
+    for item in wire.sessions {
+        sessions.push(Session { id: item.session_id.clone(), label: item.label.clone() })
+    }
+    sessions
+}
+
+pub fn decode_created_session(bytes: [u8]) -> CreatedSession fails { amber.Fault } {
+    let wire: CreatedSessionWire = std.json.decode_bytes<CreatedSessionWire>(bytes) catch {
+        std.json.Bad { .. } => fail amber.Fault { text: "invalid JSON response" }
+    }
+    let window_ids: Vec<str> = Vec.with_capacity(wire.initial_windows.len())
+    for item in wire.initial_windows {
+        window_ids.push(item.window_id.clone())
+    }
+    CreatedSession { id: wire.session_id, window_ids }
+}
+
+pub fn format_arguments(args: [str]) -> str {
+    let quoted: Vec<str> = Vec.with_capacity(args.len())
+    for arg in args {
+        if needs_quoting(arg) {
+            quoted.push(std.text.fmt_quoted(arg))
+        } else {
+            quoted.push(arg.clone())
+        }
+    }
+    std.text.join(quoted, " ")
+}
+
+priv fn needs_quoting(s: str) -> bool {
+    if s.is_empty() { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '"' || b == '\'' || b == '\\' || b == '$' {
+            return true
+        }
+        i += 1
+    }
+    false
+}

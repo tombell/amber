@@ -1,0 +1,182 @@
+namespace amber
+
+priv struct CliFakeState {
+    sessions: Vec<amber.rex.Session> = [],
+    events: Vec<str> = [],
+}
+
+priv layer CliFakeRex(state: Shared<std.sync.Mutex<CliFakeState>>): amber.rex.Rex {
+    fn list_sessions() -> Vec<amber.rex.Session> fails { Fault } {
+        state.with_mutex { mut st => st.sessions.clone() }
+    }
+
+    fn find_session(label: str) -> Option<amber.rex.Session> fails { Fault } {
+        state.with_mutex { mut st =>
+            for s in st.sessions {
+                if s.label == label { return .Some(s.clone()) }
+            }
+            .None
+        }
+    }
+
+    fn create_session(request: amber.rex.CreateSession) -> amber.rex.CreatedSession fails { Fault } {
+        state.with_mutex { mut st => st.events.push("create:${request.label}") }
+        amber.rex.CreatedSession { id: "id:${request.label}", window_ids: ["w1"] }
+    }
+
+    fn focus_window(session_id: str, window_id: str) fails { Fault } {
+        state.with_mutex { mut st => st.events.push("focus:$session_id:$window_id") }
+    }
+
+    fn kill_session(session_id: str) fails { Fault } {
+        state.with_mutex { mut st => st.events.push("kill:$session_id") }
+    }
+
+    fn select_session(session_id: str) fails { Fault } {
+        state.with_mutex { mut st => st.events.push("select:$session_id") }
+    }
+}
+
+priv layer CliNoopShell: amber.manager.HookShell {
+    fn run(_project: str, _session_id: str, _root: str, _command: str) fails { Fault } { () }
+}
+
+test "parse_invocation rejects empty target flags" {
+    let cases: Vec<Vec<str>> = [
+        ["--server=", "list"],
+        ["-S", "", "list"],
+        ["list", "--client="],
+        ["show", "-C", "", "demo"],
+    ]
+    for args in cases {
+        let res = try {
+            let _ = parse_invocation(args.view_of())?
+            ""
+        } catch {
+            UsageError { text } => text
+            Fault { .. } => "unexpected fault"
+            HelpRequested { .. } => "unexpected help"
+        }
+        assert res.contains("requires a non-empty")
+    }
+}
+
+test "parse_invocation accepts target flags before or after subcommand" {
+    let inv1 = parse_invocation(["-S", "studio", "-C", "mac", "start", "--show", "demo"])?
+    assert inv1.server == "studio"
+    assert inv1.client == "mac"
+    assert inv1.command == Command.Start { names: ["demo"], show: true }
+
+    let inv2 = parse_invocation(["start", "-S=studio", "--client=mac", "a", "b"])?
+    assert inv2.server == "studio"
+    assert inv2.client == "mac"
+    assert inv2.command == Command.Start { names: ["a", "b"], show: false }
+}
+
+test "parse_invocation handles version, help, and unknown commands" {
+    let v = parse_invocation(["--version"])?
+    assert v.command == Command.Version
+
+    let help_hit = try {
+        let _ = parse_invocation(["--help"])?
+        false
+    } catch {
+        HelpRequested { text } => text.contains("usage: amber")
+        UsageError { .. } => false
+        Fault { .. } => false
+    }
+    assert help_hit
+
+    let no_args_usage = try {
+        let _ = parse_invocation([])?
+        false
+    } catch {
+        UsageError { text } => text.contains("usage: amber")
+        HelpRequested { .. } => false
+        Fault { .. } => false
+    }
+    assert no_args_usage
+
+    let unknown = try {
+        let _ = parse_invocation(["bogus"])?
+        "unexpected ok"
+    } catch {
+        Fault { text } => text
+        UsageError { .. } => "unexpected usage"
+        HelpRequested { .. } => "unexpected help"
+    }
+    assert unknown == "\"bogus\" is not a known command"
+}
+
+test "list projects returns sorted names and empty when directory missing" {
+    let st = Shared.new_mutex(CliFakeState {})
+    defer Shared.release_mutex(move st)
+    provide { std.sys.MemFs, std.sys.Env.Test, CliFakeRex(st), CliNoopShell } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let empty = execute(Invocation { command: Command.List { running: false } })?
+        assert empty == ""
+
+        std.sys.Fs.make_dir_all("/home/tester/.config/amber/subdir")?
+        std.sys.write_text("/home/tester/.config/amber/zeta.yml", "root: /z\n")?
+        std.sys.write_text("/home/tester/.config/amber/alpha.yml", "root: /a\n")?
+        std.sys.write_text("/home/tester/.config/amber/notes.txt", "ignore\n")?
+
+        let out = execute(Invocation { command: Command.List { running: false } })?
+        assert out == "alpha\nzeta\n"
+    }
+}
+
+test "list running sessions sorts labels" {
+    let st = Shared.new_mutex(CliFakeState {
+        sessions: [
+            amber.rex.Session { id: "s2", label: "web" },
+            amber.rex.Session { id: "s1", label: "api" },
+        ],
+    })
+    defer Shared.release_mutex(move st)
+    provide { std.sys.MemFs, std.sys.Env.Test, CliFakeRex(st), CliNoopShell } {
+        let out = execute(Invocation { command: Command.List { running: true } })?
+        assert out == "api\nweb\n"
+    }
+}
+
+test "start with --show rejects multiple projects and selects first session for one" {
+    let st = Shared.new_mutex(CliFakeState {})
+    defer Shared.release_mutex(move st)
+    provide { std.sys.MemFs, std.sys.Env.Test, CliFakeRex(st), CliNoopShell } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/amber")?
+        std.sys.write_text(
+            "/home/tester/.config/amber/demo.yml",
+            "root: /demo\nsessions:\n  - label: app\n    tabs:\n      - label: main\n",
+        )?
+
+        let multi = try execute(Invocation { command: Command.Start { names: ["a", "b"], show: true } })
+        assert multi.is_err()
+
+        let _ = execute(Invocation { command: Command.Start { names: ["demo"], show: true } })?
+    }
+    let events = st.with_mutex { mut s => s.events.clone() }
+    let want: Vec<str> = ["create:app", "select:id:app"]
+    assert events == want
+}
+
+test "start rejects hooks when --server is set" {
+    let st = Shared.new_mutex(CliFakeState {})
+    defer Shared.release_mutex(move st)
+    provide { std.sys.MemFs, std.sys.Env.Test, CliFakeRex(st), CliNoopShell } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/amber")?
+        std.sys.write_text(
+            "/home/tester/.config/amber/demo.yml",
+            "root: /demo\nbefore_start:\n  - echo hi\nsessions:\n  - label: app\n    tabs:\n      - label: main\n",
+        )?
+
+        let res = try execute(Invocation {
+            server: "studio",
+            command: Command.Start { names: ["demo"], show: false },
+        })
+        let .Err(Fault { text }) = res else { assert false }
+        assert text.contains("hooks are not supported with --server")
+    }
+}

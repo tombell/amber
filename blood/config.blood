@@ -1,0 +1,598 @@
+namespace amber.config
+
+pub const SPLIT_RIGHT: str = "right"
+pub const SPLIT_DOWN: str = "down"
+
+/// A terminal or split node in a tab layout. Without `split` it is one
+/// terminal; with `split` it divides space between two child panes.
+@derive(Eq, Show)
+pub struct Pane {
+    pub label: str = "",
+    pub root: str = "",
+    pub commands: Vec<str> = [],
+    pub split: str = "",
+    pub ratio: Option<f64> = Option.None,
+    pub panes: Vec<Pane> = [],
+}
+
+pub fn Pane.empty() -> Pane { Pane {} }
+
+/// One Rex window in a session.
+@derive(Eq, Show)
+pub struct Tab {
+    pub label: str = "",
+    pub layout: Pane = Pane.empty(),
+}
+
+@derive(Eq, Show)
+pub struct Hooks {
+    pub before_start: Vec<str> = [],
+    pub after_start: Vec<str> = [],
+    pub before_stop: Vec<str> = [],
+    pub after_stop: Vec<str> = [],
+}
+
+pub fn Hooks.empty() -> Hooks { Hooks {} }
+
+pub fn Hooks.any(h: Hooks) -> bool {
+    !h.before_start.is_empty()
+        || !h.after_start.is_empty()
+        || !h.before_stop.is_empty()
+        || !h.after_stop.is_empty()
+}
+
+/// One Rex session in a project. Its label is the Rex session label.
+@derive(Eq, Show)
+pub struct Session {
+    pub label: str = "",
+    pub root: str = "",
+    pub hooks: Hooks = Hooks.empty(),
+    pub tabs: Vec<Tab> = [],
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub root: str = "",
+    pub hooks: Hooks = Hooks.empty(),
+    pub sessions: Vec<Session> = [],
+}
+
+/// Reports whether any project or session lifecycle hook is configured.
+pub fn Config.has_hooks(c: Config) -> bool {
+    if c.hooks.any() { return true }
+    for session in c.sessions {
+        if session.hooks.any() { return true }
+    }
+    false
+}
+
+/// Reports whether `name` can be used as a project or session name: 1 to 64
+/// ASCII letters, digits, `.`, `_`, or `-`, and not `.` or `..`.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Reads, decodes, validates, and resolves paths for a project config file.
+pub fn load(name: str, local: bool) -> Config needs { std.sys.Fs, std.sys.Env } fails { amber.Fault } {
+    let path = expand_home(name) catch {
+        amber.Fault { text } => fail amber.Fault { text: "expand config path: $text" }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail amber.Fault { text: "open config: $p: ${kind.message()}" }
+        std.Malformed { .. } => fail amber.Fault { text: "decode config: file is not valid UTF-8" }
+    }
+    let cfg = decode_yaml(text)?
+    validate(cfg)?
+    let config_dir = try { std.path.parent(path)? } catch { NotFound {} => "." }
+    resolve_paths(mut cfg, local, config_dir) catch {
+        amber.Fault { text } => fail amber.Fault { text: "resolve paths: $text" }
+    }
+    cfg
+}
+
+/// Decodes YAML text into a `Config`, rejecting multiple documents and unknown fields.
+pub fn decode_yaml(input: str) -> Config fails { amber.Fault } {
+    let doc = try {
+        yaml.parse_all(input)?
+    } catch {
+        yaml.Error { kind, .. } => fail amber.Fault { text: "decode config: ${std.text.show(kind)}" }
+    }
+    let count = doc.doc_count()
+    if count == 0 {
+        fail amber.Fault { text: "decode config: empty YAML document" }
+    }
+    if count > 1 {
+        fail amber.Fault { text: "decode config: multiple YAML documents are not allowed" }
+    }
+    let .Some(root_raw) = doc.doc_root(0) else {
+        fail amber.Fault { text: "decode config: empty YAML document" }
+    }
+    let root = resolve_node(doc, root_raw)?
+    if doc.is_null(root) {
+        return Config {}
+    }
+    decode_config(doc, root)?
+}
+
+priv fn resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId fails { amber.Fault } {
+    let .Some(resolved) = doc.resolve(id) else {
+        fail amber.Fault { text: "decode config: unresolved YAML alias" }
+    }
+    resolved
+}
+
+priv fn expect_map(doc: yaml.Doc, id: yaml.NodeId, ctx: str) -> yaml.NodeId fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.kind(node) != yaml.NodeKind.Map {
+        fail amber.Fault { text: "decode config: expected mapping for $ctx" }
+    }
+    node
+}
+
+priv fn decode_string(doc: yaml.Doc, id: yaml.NodeId, field: str) -> str fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return "" }
+    if doc.kind(node) != yaml.NodeKind.Scalar {
+        fail amber.Fault { text: "decode config: $field must be a string" }
+    }
+    let .Some(s) = doc.as_str(node) else {
+        fail amber.Fault { text: "decode config: $field must be a string" }
+    }
+    s
+}
+
+priv fn decode_f64_opt(doc: yaml.Doc, id: yaml.NodeId, field: str) -> Option<f64> fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return .None }
+    if doc.kind(node) != yaml.NodeKind.Scalar {
+        fail amber.Fault { text: "decode config: $field must be a number" }
+    }
+    let .Some(v) = doc.as_f64(node) else {
+        fail amber.Fault { text: "decode config: $field must be a number" }
+    }
+    .Some(v)
+}
+
+priv fn decode_string_list(doc: yaml.Doc, id: yaml.NodeId, field: str) -> Vec<str> fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return [] }
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail amber.Fault { text: "decode config: $field must be a sequence" }
+    }
+    let out: Vec<str> = []
+    let cur = doc.first_child(node)
+    while cur is .Some(elem) {
+        out.push(decode_string(doc, elem, field)?)
+        cur = doc.next_child(node, elem)
+    }
+    out
+}
+
+priv fn decode_key(doc: yaml.Doc, id: yaml.NodeId) -> str fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    let .Some(k) = doc.as_str(node) else {
+        fail amber.Fault { text: "decode config: mapping key must be a string" }
+    }
+    k
+}
+
+priv fn decode_hook_field(doc: yaml.Doc, key: str, val: yaml.NodeId, mut hooks: Hooks) -> bool fails { amber.Fault } {
+    match key {
+        "before_start" => {
+            hooks.before_start = decode_string_list(doc, val, "before_start")?
+            true
+        }
+        "after_start" => {
+            hooks.after_start = decode_string_list(doc, val, "after_start")?
+            true
+        }
+        "before_stop" => {
+            hooks.before_stop = decode_string_list(doc, val, "before_stop")?
+            true
+        }
+        "after_stop" => {
+            hooks.after_stop = decode_string_list(doc, val, "after_stop")?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn decode_layout_field(doc: yaml.Doc, key: str, val: yaml.NodeId, mut pane: Pane) -> bool fails { amber.Fault } {
+    match key {
+        "root" => {
+            pane.root = decode_string(doc, val, "root")?
+            true
+        }
+        "commands" => {
+            pane.commands = decode_string_list(doc, val, "commands")?
+            true
+        }
+        "split" => {
+            pane.split = decode_string(doc, val, "split")?
+            true
+        }
+        "ratio" => {
+            pane.ratio = decode_f64_opt(doc, val, "ratio")?
+            true
+        }
+        "panes" => {
+            pane.panes = decode_panes(doc, val)?
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn decode_config(doc: yaml.Doc, id: yaml.NodeId) -> Config fails { amber.Fault } {
+    let map = expect_map(doc, id, "config")?
+    let cfg = Config {}
+    let cur = doc.first_child(map)
+    while cur is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(map, key_id) else {
+            fail amber.Fault { text: "decode config: incomplete mapping entry" }
+        }
+        let key = decode_key(doc, key_id)?
+        if key == "root" {
+            cfg.root = decode_string(doc, val_id, "root")?
+        } else if key == "sessions" {
+            cfg.sessions = decode_sessions(doc, val_id)?
+        } else if !decode_hook_field(doc, key, val_id, mut cfg.hooks)? {
+            fail amber.Fault { text: "decode config: unknown field \"$key\"" }
+        }
+        cur = doc.next_child(map, val_id)
+    }
+    cfg
+}
+
+priv fn decode_sessions(doc: yaml.Doc, id: yaml.NodeId) -> Vec<Session> fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return [] }
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail amber.Fault { text: "decode config: sessions must be a sequence" }
+    }
+    let out: Vec<Session> = []
+    let cur = doc.first_child(node)
+    while cur is .Some(elem) {
+        out.push(decode_session(doc, elem)?)
+        cur = doc.next_child(node, elem)
+    }
+    out
+}
+
+priv fn decode_session(doc: yaml.Doc, id: yaml.NodeId) -> Session fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return Session {} }
+    let map = expect_map(doc, node, "session")?
+    let session = Session {}
+    let cur = doc.first_child(map)
+    while cur is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(map, key_id) else {
+            fail amber.Fault { text: "decode config: incomplete mapping entry" }
+        }
+        let key = decode_key(doc, key_id)?
+        if key == "label" {
+            session.label = decode_string(doc, val_id, "label")?
+        } else if key == "root" {
+            session.root = decode_string(doc, val_id, "root")?
+        } else if key == "tabs" {
+            session.tabs = decode_tabs(doc, val_id)?
+        } else if !decode_hook_field(doc, key, val_id, mut session.hooks)? {
+            fail amber.Fault { text: "decode config: unknown field \"$key\"" }
+        }
+        cur = doc.next_child(map, val_id)
+    }
+    session
+}
+
+priv fn decode_tabs(doc: yaml.Doc, id: yaml.NodeId) -> Vec<Tab> fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return [] }
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail amber.Fault { text: "decode config: tabs must be a sequence" }
+    }
+    let out: Vec<Tab> = []
+    let cur = doc.first_child(node)
+    while cur is .Some(elem) {
+        out.push(decode_tab(doc, elem)?)
+        cur = doc.next_child(node, elem)
+    }
+    out
+}
+
+priv fn decode_tab(doc: yaml.Doc, id: yaml.NodeId) -> Tab fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return Tab {} }
+    let map = expect_map(doc, node, "tab")?
+    let tab = Tab {}
+    let cur = doc.first_child(map)
+    while cur is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(map, key_id) else {
+            fail amber.Fault { text: "decode config: incomplete mapping entry" }
+        }
+        let key = decode_key(doc, key_id)?
+        if key == "label" {
+            tab.label = decode_string(doc, val_id, "label")?
+        } else if !decode_layout_field(doc, key, val_id, mut tab.layout)? {
+            fail amber.Fault { text: "decode config: unknown field \"$key\"" }
+        }
+        cur = doc.next_child(map, val_id)
+    }
+    tab
+}
+
+priv fn decode_panes(doc: yaml.Doc, id: yaml.NodeId) -> Vec<Pane> fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return [] }
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail amber.Fault { text: "decode config: panes must be a sequence" }
+    }
+    let out: Vec<Pane> = []
+    let cur = doc.first_child(node)
+    while cur is .Some(elem) {
+        out.push(decode_pane(doc, elem)?)
+        cur = doc.next_child(node, elem)
+    }
+    out
+}
+
+priv fn decode_pane(doc: yaml.Doc, id: yaml.NodeId) -> Pane fails { amber.Fault } {
+    let node = resolve_node(doc, id)?
+    if doc.is_null(node) { return Pane {} }
+    let map = expect_map(doc, node, "pane")?
+    let pane = Pane {}
+    let cur = doc.first_child(map)
+    while cur is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(map, key_id) else {
+            fail amber.Fault { text: "decode config: incomplete mapping entry" }
+        }
+        let key = decode_key(doc, key_id)?
+        if key == "label" {
+            pane.label = decode_string(doc, val_id, "label")?
+        } else if !decode_layout_field(doc, key, val_id, mut pane)? {
+            fail amber.Fault { text: "decode config: unknown field \"$key\"" }
+        }
+        cur = doc.next_child(map, val_id)
+    }
+    pane
+}
+
+/// Validates a config, collecting every problem into one error message.
+pub fn validate(c: Config) fails { amber.Fault } {
+    let problems: Vec<str> = []
+    if c.root.trim().is_empty() {
+        problems.push("root is required")
+    }
+    validate_hooks(mut problems, "", c.hooks)
+    if c.sessions.is_empty() {
+        problems.push("sessions must contain at least one session")
+    }
+
+    let session_labels: Set<str> = Set.new()
+    let si: u64 = 0
+    while si < c.sessions.len() {
+        let session = c.sessions[si].clone()
+        let session_path = "sessions[$si]"
+        if session.label.is_empty() {
+            problems.push("$session_path.label is required")
+        } else if !valid_name(session.label) {
+            problems.push("$session_path.label must be 1 to 64 ASCII letters, digits, '.', '_', or '-'")
+        } else if session_labels.contains(session.label) {
+            problems.push("$session_path.label must be unique")
+        } else {
+            let _ = session_labels.insert(session.label.clone())
+        }
+        validate_hooks(mut problems, "$session_path.", session.hooks)
+        if session.tabs.is_empty() {
+            problems.push("$session_path.tabs must contain at least one tab")
+        }
+
+        let tab_labels: Set<str> = Set.new()
+        let ti: u64 = 0
+        while ti < session.tabs.len() {
+            let tab = session.tabs[ti].clone()
+            let tab_path = "$session_path.tabs[$ti]"
+            let label = tab.label.trim()
+            if label.is_empty() {
+                problems.push("$tab_path.label is required")
+            } else if tab_labels.contains(label) {
+                problems.push("$tab_path.label must be unique")
+            } else {
+                let _ = tab_labels.insert(label)
+            }
+            validate_pane(mut problems, tab_path, tab.layout)
+            ti += 1
+        }
+        si += 1
+    }
+
+    if !problems.is_empty() {
+        let joined = std.text.join(problems, "; ")
+        fail amber.Fault { text: "invalid config: $joined" }
+    }
+}
+
+priv fn validate_pane(mut problems: Vec<str>, path: str, pane: Pane) {
+    if pane.split.is_empty() {
+        if !pane.panes.is_empty() {
+            problems.push("$path.panes requires split")
+        }
+        if pane.ratio.is_some() {
+            problems.push("$path.ratio requires split")
+        }
+        validate_commands(mut problems, "$path.commands", pane.commands)
+        return
+    }
+
+    if pane.split != SPLIT_RIGHT && pane.split != SPLIT_DOWN {
+        problems.push("$path.split must be right or down")
+    }
+    if pane.ratio is .Some(r) {
+        if !(r > 0.0 && r < 1.0) {
+            problems.push("$path.ratio must be greater than 0 and less than 1")
+        }
+    }
+    if !pane.commands.is_empty() {
+        problems.push("$path.commands cannot be used with split")
+    }
+    if !pane.label.is_empty() {
+        problems.push("$path.label cannot be used with split")
+    }
+    if pane.panes.len() != 2 {
+        problems.push("$path.panes must contain exactly two panes")
+        return
+    }
+    let pi: u64 = 0
+    while pi < pane.panes.len() {
+        let child = pane.panes[pi].clone()
+        validate_pane(mut problems, "$path.panes[$pi]", child)
+        pi += 1
+    }
+}
+
+priv fn validate_hooks(mut problems: Vec<str>, prefix: str, hooks: Hooks) {
+    validate_commands(mut problems, "${prefix}before_start", hooks.before_start)
+    validate_commands(mut problems, "${prefix}after_start", hooks.after_start)
+    validate_commands(mut problems, "${prefix}before_stop", hooks.before_stop)
+    validate_commands(mut problems, "${prefix}after_stop", hooks.after_stop)
+}
+
+priv fn validate_commands(mut problems: Vec<str>, path: str, commands: Vec<str>) {
+    let i: u64 = 0
+    while i < commands.len() {
+        if commands[i].trim().is_empty() {
+            problems.push("$path[$i] must not be empty")
+        }
+        i += 1
+    }
+}
+
+pub fn resolve_paths(mut c: Config, local: bool, config_dir: str) needs { std.sys.Env } fails { amber.Fault } {
+    if !local && !std.path.is_abs(c.root) && !is_home_path(c.root) {
+        fail amber.Fault { text: "root must be an absolute or ~ path when using --server" }
+    }
+    c.root = resolve_path(local, config_dir, c.root) catch {
+        amber.Fault { text } => fail amber.Fault { text: "root: $text" }
+    }
+
+    let si: u64 = 0
+    while si < c.sessions.len() {
+        let session = c.sessions[si].clone()
+        let session_path = "sessions[$si]"
+        session.root = resolve_path(local, c.root, session.root) catch {
+            amber.Fault { text } => fail amber.Fault { text: "$session_path.root: $text" }
+        }
+        let ti: u64 = 0
+        while ti < session.tabs.len() {
+            let tab = session.tabs[ti].clone()
+            let tab_path = "$session_path.tabs[$ti]"
+            resolve_pane(local, session.root, mut tab.layout, tab_path)?
+            session.tabs[ti] = tab
+            ti += 1
+        }
+        c.sessions[si] = session
+        si += 1
+    }
+}
+
+priv fn resolve_pane(local: bool, parent: str, mut pane: Pane, path: str) needs { std.sys.Env } fails { amber.Fault } {
+    pane.root = resolve_path(local, parent, pane.root) catch {
+        amber.Fault { text } => fail amber.Fault { text: "$path.root: $text" }
+    }
+    let pi: u64 = 0
+    while pi < pane.panes.len() {
+        let child = pane.panes[pi].clone()
+        resolve_pane(local, pane.root, mut child, "$path.panes[$pi]")?
+        pane.panes[pi] = child
+        pi += 1
+    }
+}
+
+priv fn resolve_path(local: bool, parent: str, child: str) -> str needs { std.sys.Env } fails { amber.Fault } {
+    if child.is_empty() {
+        return clean_path(parent)
+    }
+    if !local {
+        return resolve_remote(parent, child)?
+    }
+    let expanded = expand_home(child)?
+    if std.path.is_abs(expanded) {
+        return clean_path(expanded)
+    }
+    clean_path(std.path.join(parent, expanded))
+}
+
+priv fn resolve_remote(parent: str, child: str) -> str fails { amber.Fault } {
+    if child.starts_with("~") && !is_home_path(child) {
+        fail amber.Fault { text: "unsupported home path \"$child\"" }
+    }
+    if std.path.is_abs(child) {
+        return clean_path(child)
+    }
+    let combined = if !is_home_path(child) {
+        if !is_home_path(parent) {
+            return clean_path(std.path.join(parent, child))
+        }
+        "$parent/$child"
+    } else {
+        child.clone()
+    }
+    if combined.contains("\\") {
+        fail amber.Fault { text: "home path \"$combined\" must not contain a backslash with --server" }
+    }
+    let after_tilde = combined.strip_prefix("~") ?? combined.clone()
+    let trimmed = after_tilde.strip_prefix("/") ?? after_tilde
+    let rest = clean_path(trimmed)
+    if rest == ".." || rest.starts_with("../") {
+        fail amber.Fault { text: "path \"$combined\" leaves the home directory" }
+    }
+    if rest == "." {
+        return "~"
+    }
+    "~/$rest"
+}
+
+pub fn is_home_path(path: str) -> bool {
+    path == "~" || path.starts_with("~/")
+}
+
+priv fn clean_path(path: str) -> str {
+    if path.is_empty() { return "." }
+    let n = std.path.normalize(path)
+    if n.is_empty() { "." } else { n }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { amber.Fault } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail amber.Fault { text: "$$HOME is not defined" }
+    }
+    home
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } fails { amber.Fault } {
+    if path == "~" {
+        return home_dir()?
+    }
+    let rest_res = try path.strip_prefix("~/")
+    if rest_res is .Ok(rest) {
+        let home = home_dir()?
+        return std.path.join(home, rest)
+    }
+    if path.starts_with("~") {
+        fail amber.Fault { text: "unsupported home path \"$path\"" }
+    }
+    path.clone()
+}

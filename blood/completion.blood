@@ -1,0 +1,10 @@
+namespace amber.completions
+
+pub fn script_for(shell: str) -> str fails { amber.Fault } {
+    match shell {
+        "bash" => BASH
+        "fish" => FISH
+        "zsh" => ZSH
+        _ => fail amber.Fault { text: "unsupported shell \"$shell\" (supported: bash, fish, zsh)" }
+    }
+}
